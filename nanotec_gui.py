@@ -3,6 +3,7 @@
 Based on Nanotec's NanoLib example (CC BY 4.0), Nanotec GmbH & Co. KG.
 """
 import csv
+import os
 import queue
 import sys
 import threading
@@ -14,6 +15,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 from nanotec_nanolib import Nanolib as nl
+from monitor_web import Snapshot, WebMonitor
 
 ENCODER_COUNTS_PER_MOTOR_REVOLUTION = 16384
 LOG_INTERVAL_SECONDS = 300
@@ -63,6 +65,7 @@ class Connection:
         self.handle = None
         self.connected = False
         self.switch_position = 75
+        self.stopped_at_connection = False
 
     def find_ports(self):
         buses = checked(self.api.listAvailableBusHardware(), "Find interfaces")
@@ -135,7 +138,27 @@ class Connection:
             raise
         self.connected = True
         result = self.api.getDeviceName(handle)
+        # On a cold boot, permit an explicit Start without an unnecessary stop
+        # command only when the drive and NanoJ states can be read safely.
+        self.stopped_at_connection = False
+        try:
+            self.stopped_at_connection = self.read_stopped_state()
+        except Exception:
+            pass  # Unknown remains unknown; the stop control is offered first.
         return str(result.getResult()) if not result.hasError() else ""
+
+    def read_stopped_state(self):
+        if not self.connected:
+            raise RuntimeError("Controller is not connected.")
+        nanoj, error = self.nanoj_status()
+        if not nanoj & 1 or nanoj & 4 or error:
+            return False
+        def stopped(status):
+            return status & 0x4F == 0x40 or status & 0x6F in (0x21, 0x23)
+        first = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Read drive status")
+        velocity = checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity")
+        second = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Recheck drive status")
+        return stopped(first) and velocity == 0 and stopped(second)
 
     def read_feedback(self):
         if not self.connected:
@@ -231,6 +254,8 @@ class Connection:
         state, error = self.nanoj_status()
         if not state & 1 or state & 4 or error:
             raise RuntimeError(f"NanoJ must be running without an error (status {state}, error {error}).")
+        if start and not self.read_stopped_state():
+            raise RuntimeError("The drive is not confirmed stopped. Use IMMEDIATE STOP before starting the cycle.")
         index = nl.OdIndex(0x2400, 3 if start else 4)
         old = checked(self.api.readNumber(self.handle, index), "Read cycle command counter")
         new = old + 1 if old < 2147483647 else 0
@@ -280,7 +305,7 @@ class Connection:
 
 
 class App(tk.Tk):
-    def __init__(self, fullscreen=False, autoconnect=False):
+    def __init__(self, fullscreen=False, autoconnect=False, web_enabled=False):
         super().__init__()
         self.title("Nanotec motor connection")
         self.conn = Connection()
@@ -299,6 +324,13 @@ class App(tk.Tk):
         self.cycle_tracking = False
         self.next_log_due = None
         self.applied_speeds = None
+        self.applied_switch_position = None
+        self.web_snapshot = Snapshot()
+        self.web_server = None
+        self.web_timer = None
+        self.last_sample_monotonic = None
+        self.last_sample_time = None
+        self.recent_events = deque(maxlen=10)
         self.velocity_samples = deque(maxlen=10)
         self.angle_zero = None
         self.last_encoder = None
@@ -479,6 +511,14 @@ class App(tk.Tk):
         self.update_controls()
         self.poll_timer = self.after(100, self.poll)
         self.runtime_timer = self.after(1000, self.update_runtime_clock)
+        if web_enabled:
+            try:
+                self.web_server = WebMonitor(self.web_snapshot)
+                self.publish_web_snapshot()
+                print(f"Read-only monitor: http://127.0.0.1:{self.web_server.port}", flush=True)
+            except OSError as exc:
+                self.status.set(f"Web monitor unavailable: {exc}")
+                print(f"Web monitor unavailable: {exc}", file=sys.stderr, flush=True)
         if autoconnect:
             self.after(250, self.auto_connect)
 
@@ -636,7 +676,33 @@ class App(tk.Tk):
         if self.runtime_timer is not None:
             self.after_cancel(self.runtime_timer)
             self.runtime_timer = None
+        if self.web_timer is not None:
+            self.after_cancel(self.web_timer)
+            self.web_timer = None
+        if self.web_server is not None:
+            self.web_server.stop()
+            self.web_server = None
         super().destroy()
+
+    def publish_web_snapshot(self):
+        """Copy state on the Tk thread; HTTP handlers only see this snapshot."""
+        self.web_snapshot.update({
+            'connected': bool(self.conn.connected),
+            'feedback_active': bool(self.feedback_active),
+            'encoder': self.encoder.get(),
+            'angle': self.angle.get(),
+            'velocity': self.velocity.get(),
+            'runtime': self.runtime_display.get().removeprefix('Runtime '),
+            'nanoj': self.nanoj_state.get(),
+            'status': self.status.get(),
+            'cycle_request': self.cycle_request,
+            'applied_speeds': [v / 10 for v in self.applied_speeds] if self.applied_speeds else None,
+            'applied_switch_angle': self.applied_switch_position * 3.6 if self.applied_switch_position is not None else None,
+            'last_sample_time': self.last_sample_time,
+            '_sample_monotonic': self.last_sample_monotonic,
+            'events': list(reversed(self.recent_events)),
+        })
+        self.web_timer = self.after(500, self.publish_web_snapshot)
 
     def update_runtime_clock(self):
         if self.runtime_started is not None:
@@ -659,7 +725,11 @@ class App(tk.Tk):
             self.status.set("Logging failed: speed settings are unavailable.")
             return
         try:
-            self.logger.write(timestamp or datetime.now().astimezone(), event, self.applied_speeds, encoder)
+            timestamp = timestamp or datetime.now().astimezone()
+            self.logger.write(timestamp, event, self.applied_speeds, encoder)
+            self.recent_events.append({'timestamp': timestamp.isoformat(timespec='seconds'), 'event': event,
+                                       'speed1': self.applied_speeds[0] / 10, 'speed2': self.applied_speeds[1] / 10,
+                                       'encoder': encoder})
         except (OSError, ValueError) as exc:
             self.status.set(f"Logging failed: {exc}")
 
@@ -700,6 +770,7 @@ class App(tk.Tk):
 
     def connected_ui(self, name, speeds, error):
             self.switch_position.set(getattr(self.conn, 'switch_position', 75))
+            stopped = bool(getattr(self.conn, 'stopped_at_connection', False))
             self.boundary_stop_pending = False
             self.boundary_stop_anchor = None
             self.boundary_stop_target = None
@@ -708,7 +779,7 @@ class App(tk.Tk):
             if error:
                 self.speed1.set("")
                 self.speed2.set("")
-                status_message = f"Speed read failed: {error}. Cycle state unknown; stop before starting."
+                status_message = f"Speed read failed: {error}. Check settings before starting."
             else:
                 speed1, speed2 = speeds
                 speed1 = speed1 if speed1 > 0 else 80
@@ -721,11 +792,12 @@ class App(tk.Tk):
                     if 1 <= speed <= 100:
                         slider.set(speed)
                 if not (1 <= speed1 <= 100 and 1 <= speed2 <= 100):
-                    status_message = "Speed outside 0.1–10.0 rpm; adjust sliders. Cycle state unknown."
+                    status_message = "Speed outside 0.1–10.0 rpm; adjust sliders."
                 else:
-                    status_message = "Cycle state unknown; stop before starting."
+                    status_message = ("Drive reports stopped; ready to request Start." if stopped
+                                      else "Cycle state unknown; stop before starting.")
             self.pages.select(0)
-            self.set_cycle_request(None)
+            self.set_cycle_request("stopped" if stopped else None)
             self.status.set(status_message)
             self.start_feedback()
 
@@ -761,6 +833,7 @@ class App(tk.Tk):
         position = self.switch_position.get()
         def done(_):
             self.applied_speeds = values
+            self.applied_switch_position = position
             mode = "continuous rotation" if values[0] == values[1] else "two-position sequence"
             timing = "continuous speed updates while running" if values[0] == values[1] else "speeds apply at the next segment"
             self.status.set(f"Selected {mode}; switch angle applies at the next cycle, {timing}.")
@@ -784,6 +857,8 @@ class App(tk.Tk):
         self.boundary_stop_pending = False
         self.angle.set("—")
         def work():
+            if not self.conn.read_stopped_state():
+                raise RuntimeError("The drive is not confirmed stopped. Use IMMEDIATE STOP before starting the cycle.")
             self.conn.set_switch_position(position, validate_only=True)
             self.conn.set_cycle_speeds(*values, validate_only=True)
             self.conn.set_switch_position(position)
@@ -797,6 +872,7 @@ class App(tk.Tk):
             self.last_encoder = zero_count
             self.unwrapped_counts = 0
             self.applied_speeds = values
+            self.applied_switch_position = position
             self.runtime_started = requested_at
             self.runtime_stopped = None
             self.cycle_tracking = True
@@ -857,6 +933,8 @@ class App(tk.Tk):
             self.stop_cycle()
 
     def clear_feedback(self):
+        self.last_sample_monotonic = None
+        self.last_sample_time = None
         self.encoder.set("—")
         self.angle.set("—")
         self.angle_zero = None
@@ -913,6 +991,8 @@ class App(tk.Tk):
             if self.feedback_active and not self.closing:
                 values, state, sampled_at = result
                 encoder, velocity = values
+                self.last_sample_monotonic = sampled_at
+                self.last_sample_time = datetime.now().astimezone().isoformat(timespec='seconds')
                 self.set_if_changed(self.encoder, str(encoder))
                 crossed_zero = self.update_encoder_phase(encoder, sampled_at)
                 if self.angle_zero is not None:
@@ -1023,7 +1103,8 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     fullscreen = "--fullscreen" in sys.argv[1:] or (sys.platform.startswith("linux") and "--windowed" not in sys.argv[1:])
-    app = App(fullscreen=fullscreen, autoconnect=True)
+    app = App(fullscreen=fullscreen, autoconnect=True,
+              web_enabled=os.environ.get('NANOTEC_WEB_DISABLE') != '1')
     if fullscreen:
         app.attributes("-fullscreen", True)
     app.mainloop()
