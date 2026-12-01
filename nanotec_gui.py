@@ -20,6 +20,9 @@ from monitor_web import Snapshot, WebMonitor
 ENCODER_COUNTS_PER_MOTOR_REVOLUTION = 16384
 LOG_INTERVAL_SECONDS = 300
 POSITION_UNITS_PER_REVOLUTION = 100
+# The touchscreen sliders use 0.1 rpm steps; the controller uses 0.01 rpm.
+VELOCITY_UNITS_PER_RPM = 100
+VELOCITY_UNITS_PER_SLIDER_STEP = 10
 
 
 class ModeChangeBlocked(RuntimeError):
@@ -66,6 +69,7 @@ class Connection:
         self.connected = False
         self.switch_position = 75
         self.stopped_at_connection = False
+        self.velocity_scale_checked_at = None
 
     def find_ports(self):
         buses = checked(self.api.listAvailableBusHardware(), "Find interfaces")
@@ -125,6 +129,7 @@ class Connection:
             raise
 
     def connect(self, index):
+        self.velocity_scale_checked_at = None
         handle = checked(self.api.addDevice(self.devices[index]), "Add device")
         self.handle = handle
         try:
@@ -163,6 +168,9 @@ class Connection:
     def read_feedback(self):
         if not self.connected:
             raise RuntimeError("Controller is not connected.")
+        if self.velocity_scale_checked_at is None or time.monotonic() - self.velocity_scale_checked_at >= 5:
+            self.validate_velocity_scaling()
+            self.velocity_scale_checked_at = time.monotonic()
         return (self.read_encoder(),
                 checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity"))
 
@@ -176,9 +184,18 @@ class Connection:
         error = checked(self.api.readNumber(self.handle, nl.OdIndex(0x2302, 0)), "Read NanoJ error")
         return status, error
 
+    def validate_velocity_scaling(self):
+        """Avoid commanding or labeling the wrong rpm if drive units differ."""
+        units = checked(self.api.readNumber(self.handle, nl.OdIndex(0x60A9, 0)), "Read velocity unit") & 0xFFFFFFFF
+        numerator, denominator = (checked(self.api.readNumber(self.handle, nl.OdIndex(0x6096, sub)),
+                                          "Read velocity factor") for sub in (1, 2))
+        if units != 0xFEB44700 or numerator <= 0 or numerator != denominator:
+            raise RuntimeError("Velocity scaling does not match 0.01 rpm per unit. Check 0x60A9 and the 0x6096 velocity factor in Plug & Drive Studio.")
+
     def read_cycle_speeds(self):
         if not self.connected:
             raise RuntimeError("Controller is not connected.")
+        self.validate_velocity_scaling()
         speeds = tuple(checked(self.api.readNumber(self.handle, nl.OdIndex(0x2400, sub)),
                                f"Read Position {sub} speed") for sub in (1, 2))
         position = checked(self.api.readNumber(self.handle, nl.OdIndex(0x2400, 8)), "Read switching position")
@@ -210,6 +227,7 @@ class Connection:
             raise RuntimeError("Controller is not connected.")
         if any(not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 100 for v in (speed1, speed2)):
             raise ValueError("Both speeds must be whole numbers from 1 to 100.")
+        self.validate_velocity_scaling()
         state, error = self.nanoj_status()
         if not state & 1 or state & 4 or error:
             raise RuntimeError("NanoJ must be running without an error before applying speeds.")
@@ -226,7 +244,7 @@ class Connection:
             status = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Read drive status")
             velocity = checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity")
             drive_state = status & 0x6F
-            details = f"Drive status 0x{status & 0xFFFF:04X}; velocity {velocity / 10:.1f} rpm; active mode {displayed_mode}."
+            details = f"Drive status 0x{status & 0xFFFF:04X}; velocity {velocity / VELOCITY_UNITS_PER_RPM:.2f} rpm; active mode {displayed_mode}."
             switch_on_disabled = status & 0x4F == 0x40
             if not (switch_on_disabled or drive_state in (0x21, 0x23)) or velocity != 0:
                 raise ModeChangeBlocked("Stop the motor: press IMMEDIATE STOP, wait for zero velocity, then press APPLY SETTINGS. " + details)
@@ -239,11 +257,12 @@ class Connection:
         if validate_only:
             return
         try:
-            for sub, value in ((1, speed1), (2, speed2), (7, requested_mode)):
+            raw_speeds = tuple(v * VELOCITY_UNITS_PER_SLIDER_STEP for v in (speed1, speed2))
+            for sub, value in ((1, raw_speeds[0]), (2, raw_speeds[1]), (7, requested_mode)):
                 checked(self.api.writeNumber(self.handle, value, nl.OdIndex(0x2400, sub), 32), f"Write Position {sub} speed")
             actual = self.read_cycle_speeds()
             actual_mode = checked(self.api.readNumber(self.handle, nl.OdIndex(0x2400, 7)), "Read requested mode")
-            if actual != (speed1, speed2) or actual_mode != requested_mode:
+            if actual != raw_speeds or actual_mode != requested_mode:
                 raise RuntimeError(f"Readback returned {actual}.")
         except Exception as exc:
             raise RuntimeError(f"Could not set both speeds: {exc} One or both settings may have changed; check before continuing.") from exc
@@ -781,18 +800,24 @@ class App(tk.Tk):
                 self.speed2.set("")
                 status_message = f"Speed read failed: {error}. Check settings before starting."
             else:
-                speed1, speed2 = speeds
-                speed1 = speed1 if speed1 > 0 else 80
-                speed2 = speed2 if speed2 > 0 else 5
-                self.speed1.set(str(speed1))
-                self.speed2.set(str(speed1 if self.symmetric.get() else speed2))
-                if self.symmetric.get():
-                    speed2 = speed1
-                for slider, speed in zip((self.speed1_box, self.speed2_box), (speed1, speed2)):
-                    if 1 <= speed <= 100:
-                        slider.set(speed)
-                if not (1 <= speed1 <= 100 and 1 <= speed2 <= 100):
-                    status_message = "Speed outside 0.1–10.0 rpm; adjust sliders."
+                # Zero means no GUI override. Keep the existing GUI defaults of
+                # 8.0 and 0.5 rpm; NanoJ may have different programmed defaults.
+                raw1, raw2 = speeds
+                raw1 = raw1 if raw1 > 0 else 800
+                raw2 = raw2 if raw2 > 0 else 50
+                raw2 = raw1 if self.symmetric.get() else raw2
+                valid = [10 <= value <= 1000 and value % VELOCITY_UNITS_PER_SLIDER_STEP == 0
+                         for value in (raw1, raw2)]
+                for slider, variable, value, ok in zip((self.speed1_box, self.speed2_box),
+                        (self.speed1, self.speed2), (raw1, raw2), valid):
+                    if ok:
+                        slider_value = value // VELOCITY_UNITS_PER_SLIDER_STEP
+                        variable.set(str(slider_value))
+                        slider.set(slider_value)
+                    else:
+                        variable.set("")
+                if not all(valid):
+                    status_message = "Controller speed cannot be shown in 0.1 rpm steps; adjust the sliders before applying."
                 else:
                     status_message = ("Drive reports stopped; ready to request Start." if stopped
                                       else "Cycle state unknown; stop before starting.")
@@ -999,7 +1024,7 @@ class App(tk.Tk):
                     angle = ((encoder - self.angle_zero) % ENCODER_COUNTS_PER_MOTOR_REVOLUTION) * 360 / ENCODER_COUNTS_PER_MOTOR_REVOLUTION
                     self.set_if_changed(self.angle, f"{angle:.2f}")
                 self.velocity_samples.append(velocity)
-                self.set_if_changed(self.velocity, f"{sum(self.velocity_samples) / len(self.velocity_samples) / 10:.1f}")
+                self.set_if_changed(self.velocity, f"{sum(self.velocity_samples) / len(self.velocity_samples) / VELOCITY_UNITS_PER_RPM:.2f}")
                 self.show_nanoj_status(state)
                 if self.cycle_tracking and self.next_log_due is not None and sampled_at >= self.next_log_due:
                     self.next_log_due = sampled_at + LOG_INTERVAL_SECONDS
