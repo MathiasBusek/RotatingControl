@@ -155,15 +155,35 @@ class Connection:
     def read_stopped_state(self):
         if not self.connected:
             raise RuntimeError("Controller is not connected.")
+        self.last_stopped_details = None
+        self.last_stopped_status = None
         nanoj, error = self.nanoj_status()
         if not nanoj & 1 or nanoj & 4 or error:
+            self.last_stopped_details = f"NanoJ status {nanoj}, error {error}."
             return False
         def stopped(status):
             return status & 0x4F == 0x40 or status & 0x6F in (0x21, 0x23)
-        first = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Read drive status")
-        velocity = checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity")
-        second = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Recheck drive status")
-        return stopped(first) and velocity == 0 and stopped(second)
+        # A stopped drive can report a small, fluctuating measured velocity.
+        # Retry briefly, but still require an actual zero reading and a
+        # non-enabled drive state; do not infer zero from an average.
+        for attempt in range(6):
+            first = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Read drive status")
+            velocity = checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity")
+            second = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Recheck drive status")
+            self.last_stopped_status = second
+            self.last_stopped_details = (f"Drive status 0x{second & 0xFFFF:04X}; "
+                                         f"measured velocity {velocity / VELOCITY_UNITS_PER_RPM:.2f} rpm.")
+            if not stopped(first) or not stopped(second):
+                return False
+            if velocity == 0:
+                return True
+            if attempt < 5:
+                time.sleep(0.1)
+        return False
+
+    def stopped_state_message(self):
+        details = self.last_stopped_details or "Controller state could not be verified."
+        return f"Start blocked: {details} Use IMMEDIATE STOP and wait for standstill."
 
     def read_feedback(self):
         if not self.connected:
@@ -241,13 +261,13 @@ class Connection:
         active_mode = checked(self.api.readNumber(self.handle, nl.OdIndex(0x2500, 1)), "Read active cycle mode")
         displayed_mode = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6061, 0)), "Read drive operation mode")
         if requested_mode != active_mode or displayed_mode != (3 if requested_mode else 1):
-            status = checked(self.api.readNumber(self.handle, nl.OdIndex(0x6041, 0)), "Read drive status")
-            velocity = checked(self.api.readNumber(self.handle, nl.OdIndex(0x606C, 0)), "Read actual velocity")
-            drive_state = status & 0x6F
-            details = f"Drive status 0x{status & 0xFFFF:04X}; velocity {velocity / VELOCITY_UNITS_PER_RPM:.2f} rpm; active mode {displayed_mode}."
-            switch_on_disabled = status & 0x4F == 0x40
-            if not (switch_on_disabled or drive_state in (0x21, 0x23)) or velocity != 0:
+            if not self.read_stopped_state():
+                details = self.last_stopped_details or "Controller state could not be verified."
                 raise ModeChangeBlocked("Stop the motor: press IMMEDIATE STOP, wait for zero velocity, then press APPLY SETTINGS. " + details)
+            status = self.last_stopped_status
+            drive_state = status & 0x6F
+            details = f"{self.last_stopped_details} Active mode {displayed_mode}."
+            switch_on_disabled = status & 0x4F == 0x40
             if switch_on_disabled or drive_state == 0x21:
                 out_mappings = [checked(self.api.readNumber(self.handle, nl.OdIndex(0x2320, sub)),
                                         "Read NanoJ output mapping") for sub in range(1, 17)]
@@ -274,7 +294,7 @@ class Connection:
         if not state & 1 or state & 4 or error:
             raise RuntimeError(f"NanoJ must be running without an error (status {state}, error {error}).")
         if start and not self.read_stopped_state():
-            raise RuntimeError("The drive is not confirmed stopped. Use IMMEDIATE STOP before starting the cycle.")
+            raise RuntimeError(self.stopped_state_message())
         index = nl.OdIndex(0x2400, 3 if start else 4)
         old = checked(self.api.readNumber(self.handle, index), "Read cycle command counter")
         new = old + 1 if old < 2147483647 else 0
@@ -883,7 +903,8 @@ class App(tk.Tk):
         self.angle.set("—")
         def work():
             if not self.conn.read_stopped_state():
-                raise RuntimeError("The drive is not confirmed stopped. Use IMMEDIATE STOP before starting the cycle.")
+                message = getattr(self.conn, 'stopped_state_message', None)
+                raise RuntimeError(message() if message else "The drive is not confirmed stopped. Use IMMEDIATE STOP before starting the cycle.")
             self.conn.set_switch_position(position, validate_only=True)
             self.conn.set_cycle_speeds(*values, validate_only=True)
             self.conn.set_switch_position(position)
