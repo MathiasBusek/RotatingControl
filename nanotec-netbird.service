@@ -1,0 +1,14 @@
+[Unit]
+Description=Forward NetBird dashboard requests to the local Nanotec GUI
+Requires=nanotec-netbird.socket
+PartOf=nanotec-netbird.socket
+After=nanotec-netbird.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 127.0.0.1:8765
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX

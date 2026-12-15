@@ -1,0 +1,12 @@
+[Unit]
+Description=Read-only rotation dashboard on NetBird
+
+[Socket]
+# Accept IPv4 requests arriving through the NetBird tunnel only.
+BindToDevice=wt0
+ListenStream=0.0.0.0:8766
+Accept=no
+
+[Install]
+# Start whenever the VPN interface appears, independently of GUI startup.
+WantedBy=sys-subsystem-net-devices-wt0.device
